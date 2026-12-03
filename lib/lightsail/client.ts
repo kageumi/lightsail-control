@@ -1,5 +1,6 @@
 import { getCloudflareContext } from "@opennextjs/cloudflare"
 import { AwsClient } from "aws4fetch"
+import { NextResponse } from "next/server"
 
 import type {
   DiscoverResponse,
@@ -7,6 +8,30 @@ import type {
   LightsailInstanceSummary,
   LightsailPortInfo,
 } from "./types"
+
+export const NO_STORE_HEADERS = {
+  "Cache-Control": "no-store",
+} as const
+
+export function jsonNoStore<T>(data: T, status = 200): NextResponse<T> {
+  return NextResponse.json(data, { status, headers: NO_STORE_HEADERS })
+}
+
+export function lightsailErrorResponse(err: unknown, fallbackMessage: string) {
+  if (err instanceof MissingCredentialsError) {
+    return jsonNoStore({ error: err.message, code: err.code }, err.status)
+  }
+  if (err instanceof LightsailApiError) {
+    return jsonNoStore({ error: err.message, code: err.awsCode }, err.status)
+  }
+  return jsonNoStore(
+    {
+      error: err instanceof Error && err.message ? err.message : fallbackMessage,
+      code: "INTERNAL_ERROR",
+    },
+    500
+  )
+}
 
 const REGION_PATTERN = /^[a-z]{2}-[a-z]+-\d+$/
 const INSTANCE_NAME_PATTERN = /^[a-zA-Z0-9._-]+$/
@@ -95,24 +120,41 @@ async function lightsailRequest<T>(
   region: string,
   action: string,
   body: Record<string, unknown> = {},
-  timeoutMs = 10000
+  timeoutMs = 10000,
+  awsClient?: AwsClient
 ): Promise<T> {
   if (!isValidRegion(region)) {
     throw new LightsailApiError(`无效的 AWS 区域格式: ${region}`, 400, "INVALID_REGION")
   }
 
-  const aws = getAwsClient()
+  const aws = awsClient ?? getAwsClient()
   const endpoint = `https://lightsail.${region}.amazonaws.com/`
 
-  const response = await aws.fetch(endpoint, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-amz-json-1.1",
-      "X-Amz-Target": `Lightsail_20161128.${action}`,
-    },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeoutMs),
-  })
+  let response: Response
+  try {
+    response = await aws.fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-amz-json-1.1",
+        "X-Amz-Target": `Lightsail_20161128.${action}`,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+  } catch (err) {
+    if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
+      throw new LightsailApiError(
+        `Lightsail ${action} 请求超时 (${timeoutMs}ms)`,
+        504,
+        "REQUEST_TIMEOUT"
+      )
+    }
+    throw new LightsailApiError(
+      `Lightsail ${action} 网络请求失败: ${err instanceof Error ? err.message : String(err)}`,
+      502,
+      "NETWORK_ERROR"
+    )
+  }
 
   const rawText = await response.text()
   let parsed: Record<string, unknown> = {}
@@ -270,7 +312,7 @@ function normalizeInstance(
   }
 }
 
-export async function getLightsailRegions(): Promise<string[]> {
+export async function getLightsailRegions(awsClient?: AwsClient): Promise<string[]> {
   const configuredRegion = getRuntimeEnvVar("LIGHTSAIL_DEFAULT_REGION")
   const defaultRegion =
     configuredRegion && isValidRegion(configuredRegion) ? configuredRegion : "us-east-1"
@@ -283,7 +325,8 @@ export async function getLightsailRegions(): Promise<string[]> {
         includeAvailabilityZones: false,
         includeRelationalDatabaseAvailabilityZones: false,
       },
-      8000
+      8000,
+      awsClient
     )
 
     const names = (res.regions ?? [])
@@ -305,7 +348,8 @@ export async function getLightsailRegions(): Promise<string[]> {
 
 export async function discoverFirstInstance(): Promise<DiscoverResponse> {
   const startedAt = Date.now()
-  const regions = await getLightsailRegions()
+  const awsClient = getAwsClient()
+  const regions = await getLightsailRegions(awsClient)
 
   const results = await Promise.allSettled(
     regions.map(async (region) => {
@@ -313,7 +357,8 @@ export async function discoverFirstInstance(): Promise<DiscoverResponse> {
         region,
         "GetInstances",
         {},
-        8000
+        8000,
+        awsClient
       )
       return {
         region,

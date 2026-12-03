@@ -13,6 +13,7 @@ const LAST_TARGET_KEY = "lightsail:last-target"
 const IP_HISTORY_KEY = "lightsail:ip-history"
 const MAX_HISTORY_RECORDS = 20
 const POLL_INTERVAL_MS = 3000
+const MAX_POLL_CONSECUTIVE_ERRORS = 2
 const ROTATE_STEP_TIMEOUT_MS = 180_000
 const ACTION_POLL_TIMEOUT_MS = 90_000
 
@@ -42,13 +43,53 @@ interface ApiErrorPayload {
   code?: string
 }
 
+interface HttpError extends Error {
+  status?: number
+  code?: string
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === "AbortError"
+}
+
+function isTransientPollError(err: unknown): boolean {
+  if (isAbortError(err)) return false
+  const typed = err as HttpError | undefined
+  if (typed?.code === "MISSING_CREDENTIALS") return false
+  if (
+    typeof typed?.status === "number" &&
+    (typed.status === 400 ||
+      typed.status === 401 ||
+      typed.status === 403 ||
+      typed.status === 404)
+  ) {
+    return false
+  }
+  return true
+}
+
+async function parseJsonSafe<T>(res: Response): Promise<T | null> {
+  try {
+    return (await res.json()) as T
+  } catch {
+    return null
+  }
+}
+
 function readStoredTarget(): StoredTarget | null {
+  if (typeof window === "undefined") return null
   try {
     const raw = window.localStorage.getItem(LAST_TARGET_KEY)
     if (!raw) return null
-    const parsed = JSON.parse(raw) as Partial<StoredTarget>
-    if (typeof parsed.region === "string" && typeof parsed.name === "string") {
-      return { region: parsed.region, name: parsed.name }
+    const parsed = JSON.parse(raw) as Partial<StoredTarget> | null
+    if (
+      parsed &&
+      typeof parsed.region === "string" &&
+      typeof parsed.name === "string" &&
+      parsed.region.trim().length > 0 &&
+      parsed.name.trim().length > 0
+    ) {
+      return { region: parsed.region.trim(), name: parsed.name.trim() }
     }
   } catch {
     // ignore storage parse error
@@ -57,6 +98,7 @@ function readStoredTarget(): StoredTarget | null {
 }
 
 function writeStoredTarget(target: StoredTarget | null) {
+  if (typeof window === "undefined") return
   try {
     if (!target) {
       window.localStorage.removeItem(LAST_TARGET_KEY)
@@ -68,18 +110,35 @@ function writeStoredTarget(target: StoredTarget | null) {
   }
 }
 
+function isValidHistoryRecord(item: unknown): item is IpHistoryRecord {
+  if (!item || typeof item !== "object") return false
+  const rec = item as Partial<IpHistoryRecord>
+  return (
+    typeof rec.id === "string" &&
+    typeof rec.timestamp === "string" &&
+    typeof rec.region === "string" &&
+    typeof rec.instanceName === "string" &&
+    (rec.oldIp === null || typeof rec.oldIp === "string") &&
+    typeof rec.newIp === "string" &&
+    typeof rec.durationMs === "number"
+  )
+}
+
 function readIpHistory(): IpHistoryRecord[] {
+  if (typeof window === "undefined") return []
   try {
     const raw = window.localStorage.getItem(IP_HISTORY_KEY)
     if (!raw) return []
-    const parsed = JSON.parse(raw) as IpHistoryRecord[]
-    return Array.isArray(parsed) ? parsed : []
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter(isValidHistoryRecord).slice(0, MAX_HISTORY_RECORDS)
   } catch {
     return []
   }
 }
 
 function writeIpHistory(records: IpHistoryRecord[]) {
+  if (typeof window === "undefined") return
   try {
     window.localStorage.setItem(IP_HISTORY_KEY, JSON.stringify(records))
   } catch {
@@ -124,8 +183,12 @@ export function useLightsailManager() {
   const [activeAction, setActiveAction] = useState<LightsailAction | null>(null)
   const [ipHistory, setIpHistory] = useState<IpHistoryRecord[]>([])
 
-  const abortRef = useRef<AbortController | null>(null)
+  const mutationAbortRef = useRef<AbortController | null>(null)
+  const queryAbortRef = useRef<AbortController | null>(null)
   const elapsedTimerRef = useRef<number | null>(null)
+  const isMutatingRef = useRef(false)
+  const isDiscoveringRef = useRef(false)
+  const isRefreshingRef = useRef(false)
 
   const clearElapsedTimer = useCallback(() => {
     if (elapsedTimerRef.current !== null) {
@@ -140,19 +203,18 @@ export function useLightsailManager() {
         `/api/lightsail/instance?region=${encodeURIComponent(region)}&name=${encodeURIComponent(name)}`,
         { cache: "no-store", signal }
       )
-      const data = (await res.json()) as { instance?: LightsailInstanceSummary } & ApiErrorPayload
+      const data = await parseJsonSafe<{ instance?: LightsailInstanceSummary } & ApiErrorPayload>(
+        res
+      )
 
       if (!res.ok) {
-        const err = new Error(data.error || "获取实例状态失败") as Error & {
-          status?: number
-          code?: string
-        }
+        const err = new Error(data?.error || `获取实例状态失败 (${res.status})`) as HttpError
         err.status = res.status
-        err.code = data.code
+        err.code = data?.code
         throw err
       }
 
-      if (!data.instance) {
+      if (!data?.instance) {
         throw new Error("实例响应为空")
       }
       return data.instance
@@ -173,14 +235,13 @@ export function useLightsailManager() {
         body: JSON.stringify({ region, instanceName, action }),
         signal,
       })
-      const data = (await res.json()) as ApiErrorPayload & { ok?: boolean }
+      const data = await parseJsonSafe<ApiErrorPayload & { ok?: boolean }>(res)
       if (!res.ok) {
-        const err = new Error(data.error || `执行 ${action} 操作失败`) as Error & {
-          status?: number
-          code?: string
-        }
+        const err = new Error(
+          data?.error || `执行 ${action} 操作失败 (${res.status})`
+        ) as HttpError
         err.status = res.status
-        err.code = data.code
+        err.code = data?.code
         throw err
       }
     },
@@ -188,6 +249,13 @@ export function useLightsailManager() {
   )
 
   const discover = useCallback(async (clearCache = false) => {
+    if (isDiscoveringRef.current || isMutatingRef.current) return
+    isDiscoveringRef.current = true
+
+    queryAbortRef.current?.abort()
+    const controller = new AbortController()
+    queryAbortRef.current = controller
+
     if (clearCache) {
       writeStoredTarget(null)
     }
@@ -196,16 +264,23 @@ export function useLightsailManager() {
     setMissingCredentials(false)
 
     try {
-      const res = await fetch("/api/lightsail/discover", { cache: "no-store" })
-      const data = (await res.json()) as DiscoverResponse & ApiErrorPayload
+      const res = await fetch("/api/lightsail/discover", {
+        cache: "no-store",
+        signal: controller.signal,
+      })
+      const data = await parseJsonSafe<DiscoverResponse & ApiErrorPayload>(res)
 
       if (!res.ok) {
-        if (data.code === "MISSING_CREDENTIALS") {
+        if (data?.code === "MISSING_CREDENTIALS") {
           setMissingCredentials(true)
           setInstance(null)
           return
         }
-        throw new Error(data.error || "扫描 Lightsail 区域失败")
+        throw new Error(data?.error || `扫描 Lightsail 区域失败 (${res.status})`)
+      }
+
+      if (!data) {
+        throw new Error("扫描响应格式无效")
       }
 
       setScanMeta({
@@ -222,8 +297,13 @@ export function useLightsailManager() {
         writeStoredTarget(null)
       }
     } catch (err) {
+      if (isAbortError(err)) return
       setError(err instanceof Error ? err.message : "扫描失败")
     } finally {
+      if (queryAbortRef.current === controller) {
+        queryAbortRef.current = null
+      }
+      isDiscoveringRef.current = false
       setIsLoading(false)
     }
   }, [])
@@ -235,14 +315,17 @@ export function useLightsailManager() {
 
     const cached = readStoredTarget()
     if (cached) {
+      const controller = new AbortController()
+      queryAbortRef.current = controller
       try {
-        const found = await fetchInstance(cached.region, cached.name)
+        const found = await fetchInstance(cached.region, cached.name, controller.signal)
         setInstance(found)
         setLastRefreshedAt(new Date().toISOString())
         setIsLoading(false)
         return
       } catch (err) {
-        const typed = err as Error & { status?: number; code?: string }
+        if (isAbortError(err)) return
+        const typed = err as HttpError
         if (typed.code === "MISSING_CREDENTIALS") {
           setMissingCredentials(true)
           setInstance(null)
@@ -251,6 +334,10 @@ export function useLightsailManager() {
         }
         // Cached target may have been deleted or moved; fall back to full discovery.
         writeStoredTarget(null)
+      } finally {
+        if (queryAbortRef.current === controller) {
+          queryAbortRef.current = null
+        }
       }
     }
 
@@ -267,30 +354,45 @@ export function useLightsailManager() {
 
     return () => {
       active = false
-      abortRef.current?.abort()
+      mutationAbortRef.current?.abort()
+      queryAbortRef.current?.abort()
       clearElapsedTimer()
     }
   }, [clearElapsedTimer, initialLoad])
 
   const refresh = useCallback(async () => {
+    if (isRefreshingRef.current || isDiscoveringRef.current || isMutatingRef.current) {
+      return
+    }
     if (!instance) {
       await discover(false)
       return
     }
+
+    isRefreshingRef.current = true
+    queryAbortRef.current?.abort()
+    const controller = new AbortController()
+    queryAbortRef.current = controller
+
     setIsRefreshing(true)
     setError(null)
     try {
-      const updated = await fetchInstance(instance.region, instance.name)
+      const updated = await fetchInstance(instance.region, instance.name, controller.signal)
       setInstance(updated)
       setLastRefreshedAt(new Date().toISOString())
     } catch (err) {
-      const typed = err as Error & { code?: string }
+      if (isAbortError(err)) return
+      const typed = err as HttpError
       if (typed.code === "MISSING_CREDENTIALS") {
         setMissingCredentials(true)
       } else {
         setError(typed.message || "刷新实例状态失败")
       }
     } finally {
+      if (queryAbortRef.current === controller) {
+        queryAbortRef.current = null
+      }
+      isRefreshingRef.current = false
       setIsRefreshing(false)
     }
   }, [discover, fetchInstance, instance])
@@ -304,13 +406,26 @@ export function useLightsailManager() {
       signal: AbortSignal
     ): Promise<LightsailInstanceSummary> => {
       const deadline = Date.now() + timeoutMs
+      let consecutiveErrors = 0
+
       while (Date.now() < deadline) {
         await sleep(POLL_INTERVAL_MS, signal)
-        const current = await fetchInstance(region, name, signal)
-        setInstance(current)
-        setLastRefreshedAt(new Date().toISOString())
-        if (predicate(current)) {
-          return current
+        try {
+          const current = await fetchInstance(region, name, signal)
+          consecutiveErrors = 0
+          setInstance(current)
+          setLastRefreshedAt(new Date().toISOString())
+          if (predicate(current)) {
+            return current
+          }
+        } catch (err) {
+          if (signal.aborted || isAbortError(err)) {
+            throw err
+          }
+          consecutiveErrors += 1
+          if (!isTransientPollError(err) || consecutiveErrors > MAX_POLL_CONSECUTIVE_ERRORS) {
+            throw err
+          }
         }
       }
       throw new Error("等待实例状态变更超时，请稍后点击刷新查看最新状态")
@@ -319,11 +434,13 @@ export function useLightsailManager() {
   )
 
   const rotateIpv4 = useCallback(async () => {
-    if (!instance) return
+    if (!instance || isMutatingRef.current) return
+    isMutatingRef.current = true
 
-    abortRef.current?.abort()
+    queryAbortRef.current?.abort()
+    mutationAbortRef.current?.abort()
     const controller = new AbortController()
-    abortRef.current = controller
+    mutationAbortRef.current = controller
 
     const startedAt = Date.now()
     const oldIp = instance.publicIpAddress
@@ -394,23 +511,29 @@ export function useLightsailManager() {
         })
       }
     } catch (err) {
-      if ((err as Error).name === "AbortError") {
+      if (isAbortError(err)) {
         return
       }
       setRotationPhase("error")
       setError(err instanceof Error ? err.message : "更换 IPv4 失败")
     } finally {
+      if (mutationAbortRef.current === controller) {
+        mutationAbortRef.current = null
+      }
+      isMutatingRef.current = false
       clearElapsedTimer()
     }
   }, [clearElapsedTimer, instance, pollUntil, sendAction])
 
   const runPowerAction = useCallback(
     async (action: LightsailAction) => {
-      if (!instance) return
+      if (!instance || isMutatingRef.current) return
+      isMutatingRef.current = true
 
-      abortRef.current?.abort()
+      queryAbortRef.current?.abort()
+      mutationAbortRef.current?.abort()
       const controller = new AbortController()
-      abortRef.current = controller
+      mutationAbortRef.current = controller
 
       setError(null)
       setActiveAction(action)
@@ -438,11 +561,15 @@ export function useLightsailManager() {
           )
         }
       } catch (err) {
-        if ((err as Error).name === "AbortError") {
+        if (isAbortError(err)) {
           return
         }
         setError(err instanceof Error ? err.message : "执行电源操作失败")
       } finally {
+        if (mutationAbortRef.current === controller) {
+          mutationAbortRef.current = null
+        }
+        isMutatingRef.current = false
         setActiveAction(null)
       }
     },
@@ -453,6 +580,8 @@ export function useLightsailManager() {
     setIpHistory([])
     writeIpHistory([])
   }, [])
+
+  const rediscover = useCallback(() => discover(true), [discover])
 
   const isRotating =
     rotationPhase === "stopping" ||
@@ -475,7 +604,7 @@ export function useLightsailManager() {
     activeAction,
     ipHistory,
     refresh,
-    rediscover: () => discover(true),
+    rediscover,
     rotateIpv4,
     runPowerAction,
     clearHistory,

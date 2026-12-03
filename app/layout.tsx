@@ -29,7 +29,7 @@ export default function RootLayout({
     <html
       lang="zh-CN"
       suppressHydrationWarning
-      className={cn("antialiased", fontSans.variable, "font-sans", jetbrainsMono.variable)}
+      className={cn("antialiased", fontSans.variable, "font-mono", jetbrainsMono.variable)}
     >
       <body>
         <ThemeProvider>{children}</ThemeProvider>

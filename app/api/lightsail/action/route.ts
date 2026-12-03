@@ -1,33 +1,29 @@
-import { NextResponse } from "next/server"
-
 import {
   executeInstanceAction,
   isValidInstanceName,
   isValidRegion,
-  LightsailApiError,
-  MissingCredentialsError,
+  jsonNoStore,
+  lightsailErrorResponse,
 } from "@/lib/lightsail/client"
 import type { LightsailAction } from "@/lib/lightsail/types"
 
 export const dynamic = "force-dynamic"
 
-const NO_STORE_HEADERS = {
-  "Cache-Control": "no-store",
-}
-
 const ALLOWED_ACTIONS = new Set<LightsailAction>(["stop", "start", "reboot"])
 
 export async function POST(request: Request) {
-  let payload: Record<string, unknown>
+  let rawPayload: unknown
   try {
-    payload = (await request.json()) as Record<string, unknown>
+    rawPayload = await request.json()
   } catch {
-    return NextResponse.json(
-      { error: "请求体必须是合法的 JSON", code: "BAD_REQUEST" },
-      { status: 400, headers: NO_STORE_HEADERS }
-    )
+    return jsonNoStore({ error: "请求体必须是合法的 JSON", code: "BAD_REQUEST" }, 400)
   }
 
+  if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) {
+    return jsonNoStore({ error: "请求体必须是 JSON 对象", code: "BAD_REQUEST" }, 400)
+  }
+
+  const payload = rawPayload as Record<string, unknown>
   const region = typeof payload.region === "string" ? payload.region.trim() : ""
   const instanceName =
     typeof payload.instanceName === "string" ? payload.instanceName.trim() : ""
@@ -38,12 +34,12 @@ export async function POST(request: Request) {
     !isValidInstanceName(instanceName) ||
     !ALLOWED_ACTIONS.has(action as LightsailAction)
   ) {
-    return NextResponse.json(
+    return jsonNoStore(
       {
         error: "参数错误：需要有效的 region、instanceName 和 action (stop/start/reboot)",
         code: "BAD_REQUEST",
       },
-      { status: 400, headers: NO_STORE_HEADERS }
+      400
     )
   }
 
@@ -53,29 +49,8 @@ export async function POST(request: Request) {
       instanceName,
       action as LightsailAction
     )
-    return NextResponse.json(
-      { ok: true, action, operations: result.operations },
-      { headers: NO_STORE_HEADERS }
-    )
+    return jsonNoStore({ ok: true, action, operations: result.operations })
   } catch (err) {
-    if (err instanceof MissingCredentialsError) {
-      return NextResponse.json(
-        { error: err.message, code: err.code },
-        { status: err.status, headers: NO_STORE_HEADERS }
-      )
-    }
-    if (err instanceof LightsailApiError) {
-      return NextResponse.json(
-        { error: err.message, code: err.awsCode },
-        { status: err.status, headers: NO_STORE_HEADERS }
-      )
-    }
-    return NextResponse.json(
-      {
-        error: err instanceof Error ? err.message : "执行实例操作失败",
-        code: "INTERNAL_ERROR",
-      },
-      { status: 500, headers: NO_STORE_HEADERS }
-    )
+    return lightsailErrorResponse(err, "执行实例操作失败")
   }
 }
